@@ -1,0 +1,150 @@
+name: 'Stage 2: Model Deployment'
+
+on:
+  push:
+    branches: [develop, 'data/**', 'model/**']
+    paths:
+      - 'data/raw/**'
+      - 'src/**'
+  workflow_dispatch:
+
+env:
+  PYTHON_VERSION: '3.11'
+
+jobs:
+  preprocess:
+    name: Data Preprocessing
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Verify dataset exists
+        run: |
+          if [ ! -f "data/raw/Video_Games_Sales_Cleaned.csv" ]; then
+            echo "[ERROR] Dataset not found at data/raw/Video_Games_Sales_Cleaned.csv"
+            echo "Please download from Kaggle and place in data/raw/"
+            exit 1
+          fi
+          echo "[PASS] Dataset found"
+          wc -l data/raw/Video_Games_Sales_Cleaned.csv
+
+      - name: Run preprocessing pipeline
+        working-directory: src
+        run: python preprocess.py
+
+      - name: Upload processed data artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: processed-data-${{ github.run_id }}
+          path: data/processed/
+          retention-days: 30
+
+      - name: Display preprocessing report
+        run: |
+          echo "========================================"
+          echo "  PREPROCESSING METADATA REPORT"
+          echo "========================================"
+          cat data/processed/preprocessing_metadata.json | python -m json.tool
+
+  train:
+    name: Model Training & Evaluation
+    runs-on: ubuntu-latest
+    needs: preprocess
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download processed data
+        uses: actions/download-artifact@v6
+        with:
+          name: processed-data-${{ github.run_id }}
+          path: data/processed/
+
+      - name: Train model
+        working-directory: src
+        run: python train.py
+
+      - name: Evaluate model (quality gates)
+        working-directory: src
+        run: python evaluate.py
+
+      - name: Upload trained model artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: trained-model-${{ github.run_id }}
+          path: |
+            models/model.joblib
+            models/metrics.json
+            models/training_metadata.json
+            models/evaluation_report.json
+          retention-days: 90
+
+      - name: Display training report
+        run: |
+          echo "========================================"
+          echo "  MODEL TRAINING REPORT"
+          echo "========================================"
+          echo "--- Metrics ---"
+          cat models/metrics.json | python -m json.tool
+          echo ""
+          echo "--- Evaluation / Quality Gates ---"
+          cat models/evaluation_report.json | python -m json.tool
+          echo ""
+          echo "--- Feature Importance (Top 10) ---"
+          cat models/training_metadata.json | python -c "
+import json, sys
+meta = json.load(sys.stdin)
+for feat, imp in meta.get('feature_importance', {}).items():
+    print(f'  {feat}: {imp}')
+"
+
+      - name: Gate check - fail if model doesn't meet thresholds
+        run: |
+          python << 'PYEOF'
+import json, sys
+with open('models/evaluation_report.json') as f:
+    report = json.load(f)
+gates = report['quality_gates']
+print(f"R2: {report['metrics']['r2']:.4f} (threshold: >= {gates['thresholds']['r2']})")
+print(f"RMSE: {report['metrics']['rmse']:.4f} (threshold: <= {gates['thresholds']['rmse']})")
+print(f"MAE: {report['metrics']['mae']:.4f} (threshold: <= {gates['thresholds']['mae']})")
+if not report['deployable']:
+    print("[FAIL] Model FAILED quality gates. NOT deploying.")
+    sys.exit(1)
+print("[PASS] Model PASSED quality gates. Ready for deployment.")
+PYEOF
+
+  deploy-gate:
+    name: Model Deployment Gate
+    runs-on: ubuntu-latest
+    needs: train
+    steps:
+      - name: Stage 2 Complete
+        run: |
+          echo "=========================================="
+          echo "  STAGE 2: MODEL DEPLOYMENT - COMPLETE"
+          echo "=========================================="
+          echo "Pipeline completed:"
+          echo "  1. Data preprocessing"
+          echo "  2. Model training (LightGBM)"
+          echo "  3. Evaluation with quality gates"
+          echo "  4. Model artifact uploaded"
+          echo ""
+          echo "Model artifact ready for Stage 3: Continuous Delivery"

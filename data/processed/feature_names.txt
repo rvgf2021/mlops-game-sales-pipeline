@@ -1,0 +1,10 @@
+console
+genre
+publisher
+developer
+critic_score
+release_year
+game_age
+release_decade
+score_bucket
+is_modern

@@ -1,0 +1,97 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: game-sales-predictor-v2
+  namespace: argocd
+  labels:
+    app.kubernetes.io/name: game-sales-predictor
+    app.kubernetes.io/version: "v2"
+    app.kubernetes.io/component: mlops-pipeline
+    app.kubernetes.io/managed-by: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+    description: "Video Game Sales Predictor - Full MLOps Pipeline (CI/CD/CT) via ArgoCD GitOps"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/rvgf2021/mlops-game-sales-pipeline.git
+    targetRevision: main
+    path: k8s
+    directory:
+      recurse: false
+      include: "deployment.yaml,service.yaml,argocd-application.yaml"
+    helm: {}
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: mlops-production
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+      allowEmpty: false
+    syncOptions:
+      - CreateNamespace=true
+      - PrunePropagationPolicy=foreground
+      - PruneLast=true
+      - ApplyOutOfSyncOnly=true
+      - Validate=true
+    managedNamespaceMetadata:
+      labels:
+        app.kubernetes.io/part-of: game-sales-predictor
+      annotations:
+        argocd.argoproj.io/tracking-id: game-sales-predictor-v2
+    retry:
+      limit: 5
+      backoff:
+        duration: 5s
+        factor: 2
+        maxDuration: 3m
+  revisionHistoryLimit: 10
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      jsonPointers:
+        - /spec/replicas
+---
+# ArgoCD ApplicationSet for multi-environment deployment
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: game-sales-predictor-environments
+  namespace: argocd
+spec:
+  generators:
+    - list:
+        elements:
+          - env: staging
+            namespace: mlops-staging
+            replicaCount: 1
+          - env: production
+            namespace: mlops-production
+            replicaCount: 2
+  template:
+    metadata:
+      name: "game-sales-predictor-{{env}}"
+      labels:
+        app.kubernetes.io/name: game-sales-predictor
+        app.kubernetes.io/version: "v2"
+        environment: "{{env}}"
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+    spec:
+      project: default
+      source:
+        repoURL: https://github.com/rvgf2021/mlops-game-sales-pipeline.git
+        targetRevision: main
+        path: k8s
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: "{{namespace}}"
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=true

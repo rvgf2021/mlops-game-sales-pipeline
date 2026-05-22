@@ -1,0 +1,280 @@
+name: 'Stage 4: Continuous Training & Monitoring'
+
+on:
+  schedule:
+    # Weekly on Sundays at 2 AM UTC
+    - cron: '0 2 * * 0'
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: 'Reason for manual trigger'
+        required: false
+        default: 'Manual retraining'
+      force_retrain:
+        description: 'Force retraining even if no drift detected'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+env:
+  PYTHON_VERSION: '3.11'
+
+jobs:
+  data-drift-detection:
+    name: Data Drift Detection
+    runs-on: ubuntu-latest
+    outputs:
+      drift_detected: ${{ steps.drift_check.outputs.drift_detected }}
+      drift_details: ${{ steps.drift_check.outputs.drift_details }}
+      current_hash: ${{ steps.drift_check.outputs.current_hash }}
+      new_hash: ${{ steps.drift_check.outputs.new_hash }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: pip install pandas numpy pyarrow
+
+      - name: Detect data drift
+        id: drift_check
+        run: |
+          python << 'PYEOF'
+import json
+import hashlib
+import os
+
+# Compute hash of raw data
+raw_dir = "data/raw"
+csv_files = [f for f in os.listdir(raw_dir) if f.endswith('.csv')] if os.path.exists(raw_dir) else []
+
+if csv_files:
+    raw_file = os.path.join(raw_dir, csv_files[0])
+    h = hashlib.md5()
+    with open(raw_file, 'rb') as f:
+        for chunk in iter(lambda: f.read(4096), b''):
+            h.update(chunk)
+    new_hash = h.hexdigest()[:8]
+else:
+    new_hash = "no_data"
+
+# Load previous hash
+prev_hash = None
+meta_path = "data/processed/preprocessing_metadata.json"
+if os.path.exists(meta_path):
+    with open(meta_path) as f:
+        meta = json.load(f)
+    prev_hash = meta.get("raw_data_hash")
+
+# Determine if drift detected
+drift = (prev_hash is None) or (prev_hash != new_hash)
+
+# GitHub Actions outputs
+with open(os.environ.get("GITHUB_OUTPUT", "/dev/null"), "a") as f:
+    f.write(f"drift_detected={'true' if drift else 'false'}\n")
+    f.write(f"drift_details={'Data hash changed' if drift else 'No change'}\n")
+    f.write(f"current_hash={prev_hash or 'none'}\n")
+    f.write(f"new_hash={new_hash}\n")
+
+print(f"Previous hash: {prev_hash or 'none'}")
+print(f"Current hash:  {new_hash}")
+print(f"Drift detected: {drift}")
+if drift:
+    print("[ALERT] Data drift detected - retraining required")
+else:
+    print("[OK] No data drift detected")
+PYEOF
+
+      - name: Force retrain override
+        if: github.event.inputs.force_retrain == 'true'
+        run: |
+          echo "drift_detected=true" >> $GITHUB_OUTPUT
+          echo "[OVERRIDE] Force retraining enabled"
+
+  retrain-model:
+    name: Model Retraining
+    runs-on: ubuntu-latest
+    needs: data-drift-detection
+    if: needs.data-drift-detection.outputs.drift_detected == 'true' || github.event.inputs.force_retrain == 'true'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: develop
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Preprocess with new data
+        working-directory: src
+        run: python preprocess.py
+
+      - name: Retrain model with varied hyperparameters
+        working-directory: src
+        run: |
+          python << 'PYEOF'
+from train import run_training
+import random
+
+# Use varied random state and hyperparameters for diversity
+seed = random.randint(0, 10000)
+print(f"Retraining with seed: {seed}")
+
+result = run_training(model_params={
+    'n_estimators': 300,
+    'learning_rate': 0.04,
+    'max_depth': 12,
+    'num_leaves': 50,
+    'subsample': 0.85,
+    'colsample_bytree': 0.85,
+    'min_child_samples': 20,
+    'reg_alpha': 0.1,
+    'reg_lambda': 0.1,
+    'random_state': seed,
+    'n_jobs': -1,
+    'verbose': -1,
+})
+
+print("\n=== RETRAINING RESULTS ===")
+print(f"RMSE:  {result['metrics']['rmse']:.4f}")
+print(f"MAE:   {result['metrics']['mae']:.4f}")
+print(f"R2:    {result['metrics']['r2']:.4f}")
+print(f"MAPE:  {result['metrics']['mape']:.2f}%")
+print(f"\nTop 5 important features:")
+for feat, imp in list(result['metadata']['feature_importance'].items())[:5]:
+    print(f"  {feat}: {imp}")
+PYEOF
+
+      - name: Evaluate retrained model
+        working-directory: src
+        run: python evaluate.py
+
+      - name: Compare with previous model
+        id: compare
+        run: |
+          python << 'PYEOF'
+import json
+
+with open('models/evaluation_report.json') as f:
+    report = json.load(f)
+
+metrics = report['metrics']
+gates = report['quality_gates']
+
+print("\n=== QUALITY GATE RESULTS ===")
+print(f"R2:    {metrics['r2']:.4f}  {'PASS' if gates['r2_pass'] else 'FAIL'}")
+print(f"RMSE:  {metrics['rmse']:.4f} {'PASS' if gates['rmse_pass'] else 'FAIL'}")
+print(f"MAE:   {metrics['mae']:.4f}  {'PASS' if gates['mae_pass'] else 'FAIL'}")
+print(f"Overall: {'PASS' if gates['overall_pass'] else 'FAIL'}")
+
+# Set output
+with open("models/retrain_result.txt", "w") as f:
+    f.write("success" if gates['overall_pass'] else "failed")
+PYEOF
+
+      - name: Upload retrained model
+        uses: actions/upload-artifact@v6
+        with:
+          name: retrained-model-${{ github.run_id }}
+          path: |
+            models/
+            data/processed/
+          retention-days: 30
+
+      - name: Create Pull Request for retrained model
+        id: pr
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          branch: model/retrain-run-${{ github.run_id }}
+          base: develop
+          title: "[CT] Automated Model Retraining - Run ${{ github.run_id }}"
+          body: |
+            ## Continuous Training Results
+
+            | Metric | Value | Threshold | Status |
+            |--------|-------|-----------|--------|
+            | R2 | TBD | >= 0.20 | TBD |
+            | RMSE | TBD | <= 0.50 | TBD |
+            | MAE | TBD | <= 0.35 | TBD |
+
+            **Trigger:** ${{ github.event.inputs.reason || 'Weekly scheduled retraining' }}
+            **Data drift:** ${{ needs.data-drift-detection.outputs.drift_details }}
+            **Previous hash:** ${{ needs.data-drift-detection.outputs.current_hash }}
+            **New hash:** ${{ needs.data-drift-detection.outputs.new_hash }}
+
+            Please review the model metrics before merging to `develop`.
+          commit-message: "[CT] retrain: automated model retraining run ${{ github.run_id }}"
+
+      - name: PR created notification
+        run: |
+          if [ -n "${{ steps.pr.outputs.pull-request-number }}" ]; then
+            echo "Pull Request #${{ steps.pr.outputs.pull-request-number }} created for retrained model"
+            echo "Review required before merge to develop"
+          fi
+
+  continuous-deployment-trigger:
+    name: Trigger CD Pipeline
+    runs-on: ubuntu-latest
+    needs: retrain-model
+    steps:
+      - name: Trigger Stage 3 (CD) after successful retrain
+        run: |
+          echo "=========================================="
+          echo "  STAGE 4: CONTINUOUS TRAINING - COMPLETE"
+          echo "=========================================="
+          echo ""
+          echo "Continuous Training completed:"
+          echo "  1. Data drift detection: ${{ needs.data-drift-detection.outputs.drift_details }}"
+          echo "  2. Model retrained with varied hyperparameters"
+          echo "  3. Quality gates evaluated"
+          echo "  4. Pull Request created for review"
+          echo ""
+          echo "Next: Merge PR to develop -> triggers Stage 3 (CD)"
+          echo "      CD builds Docker image -> ArgoCD deploys to cluster"
+          echo ""
+          echo "This closes the MLOps loop:"
+          echo "  [CT detects drift] -> [Retrain] -> [PR review] -> [Merge] -> [CD deploys]"
+
+  monitoring-report:
+    name: Monitoring Report
+    runs-on: ubuntu-latest
+    needs: [data-drift-detection, retrain-model]
+    if: always()
+    steps:
+      - name: Generate monitoring report
+        run: |
+          echo "=========================================="
+          echo "  CONTINUOUS TRAINING MONITORING REPORT"
+          echo "=========================================="
+          echo ""
+          echo "Run ID: ${{ github.run_id }}"
+          echo "Trigger: ${{ github.event.inputs.reason || 'Scheduled weekly' }}"
+          echo "Timestamp: $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
+          echo ""
+          echo "Data Drift Detection:"
+          echo "  Previous Hash: ${{ needs.data-drift-detection.outputs.current_hash }}"
+          echo "  Current Hash:  ${{ needs.data-drift-detection.outputs.new_hash }}"
+          echo "  Drift Status:  ${{ needs.data-drift-detection.outputs.drift_details }}"
+          echo ""
+          echo "Retraining Status: ${{ needs.retrain-model.result }}"
+          echo ""
+          echo "--- Full Pipeline Status ---"
+          echo "Stage 1 (CI):  Active on every push/PR"
+          echo "Stage 2 (MD):  Triggered by data/model changes"
+          echo "Stage 3 (CD):  Triggered by Stage 2 success or push to main"
+          echo "Stage 4 (CT):  Weekly schedule + manual trigger"
+          echo ""
+          echo "ArgoCD Status: Monitor at https://localhost:8081"

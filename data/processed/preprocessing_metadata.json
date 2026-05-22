@@ -1,0 +1,36 @@
+{
+  "raw_data_hash": "547890db",
+  "num_train_samples": 14004,
+  "num_test_samples": 3501,
+  "num_features": 10,
+  "feature_names": [
+    "console",
+    "genre",
+    "publisher",
+    "developer",
+    "critic_score",
+    "release_year",
+    "game_age",
+    "release_decade",
+    "score_bucket",
+    "is_modern"
+  ],
+  "target": "total_sales",
+  "test_size": 0.2,
+  "numeric_features": [
+    "critic_score",
+    "release_year"
+  ],
+  "categorical_features": [
+    "console",
+    "genre",
+    "publisher",
+    "developer"
+  ],
+  "engineered_features": [
+    "game_age",
+    "release_decade",
+    "score_bucket",
+    "is_modern"
+  ]
+}
